@@ -141,7 +141,7 @@ describe('time helpers', () => {
 })
 
 describe('work', () => {
-  const item = (extra: Partial<WorkItem>): WorkItem => ({ key: 'k', repoPath: 'c:\\dev\\r', repo: 'r', root: false, name: 'fix', path: 'c:\\dev\\r\\.claude\\worktrees\\fix', branch: 'fix', base: 'main', state: 'new', changed: 0, ahead: 0, toPush: null, hasRemote: true, sessionOpen: false, locked: false, lastCommitAt: null, pr: null, ...extra })
+  const item = (extra: Partial<WorkItem>): WorkItem => ({ key: 'k', repoPath: 'c:\\dev\\r', repo: 'r', root: false, name: 'fix', path: 'c:\\dev\\r\\.claude\\worktrees\\fix', branch: 'fix', base: 'main', state: 'new', changed: 0, ahead: 0, squash: null, toPush: null, hasRemote: true, sessionOpen: false, locked: false, lastCommitAt: null, pr: null, ...extra })
 
   it('says what is in a worktree and how far it has come', () => {
     expect(workDetail(item({}))).toBe('No commits yet · from main')
@@ -152,6 +152,7 @@ describe('work', () => {
     expect(workDetail(item({ state: 'pending-merge', ahead: 3, hasRemote: false }))).toBe('3 commits not in main')
     expect(workDetail(item({ state: 'pending-merge', ahead: 1, toPush: 0, pr: { number: 8, url: 'https://github.com/o/r/pull/8' } }))).toBe('1 commit not in main · pushed · pull request #8 open')
     expect(workDetail(item({ state: 'ready' }))).toBe('Everything is in main')
+    expect(workDetail(item({ state: 'ready', squash: { into: 'DEV', commit: '0123456789abcdef' } }))).toBe('Squash-merged into DEV as 01234567')
     expect(workDetail(item({ state: 'working' }))).toBe('A session is busy here')
   })
 

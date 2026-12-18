@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { prismaToRun, worktreeName } from '../../src/shared/types.ts'
-import { agentCommand, claudeStreamText, createdFrom, installCommand, parseStatus, prismaOutputs, parseWorktreeList, prInText, rootState, unlinkOutward, WorkManager, workState, worktreeNameError } from '../../src/core/work.ts'
+import { agentCommand, claudeStreamText, createdFrom, installCommand, limiter, parseStatus, prismaOutputs, parseWorktreeList, prInText, rootState, unlinkOutward, WorkManager, workState, worktreeNameError } from '../../src/core/work.ts'
 import type { LiveStatus, WorkRun } from '../../src/shared/types.ts'
 import { tmpDir } from './helpers.ts'
 
@@ -11,6 +11,34 @@ import { tmpDir } from './helpers.ts'
 vi.setConfig({ testTimeout: 30_000 })
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
+
+describe('limiter', () => {
+  it('runs at most n at a time, in the order they came', async () => {
+    const limit = limiter(2)
+    let running = 0
+    let most = 0
+    const order: number[] = []
+    await Promise.all(
+      [1, 2, 3, 4, 5].map((n) =>
+        limit(async () => {
+          running++
+          most = Math.max(most, running)
+          order.push(n)
+          await new Promise((resolve) => setTimeout(resolve, 10))
+          running--
+        })
+      )
+    )
+    expect(most).toBe(2)
+    expect(order).toEqual([1, 2, 3, 4, 5])
+  })
+
+  it('frees the slot of one that fails', async () => {
+    const limit = limiter(1)
+    await expect(limit(async () => Promise.reject(new Error('no')))).rejects.toThrow('no')
+    expect(await limit(async () => 'yes')).toBe('yes')
+  })
+})
 
 describe('reading git output', () => {
   it('reads the worktree list', () => {
@@ -306,6 +334,121 @@ describe('a worktree from start to cleanup', () => {
     expect(git(repo, 'branch', '--list', 'squashed')).toBe('')
   })
 
+  describe('cleaning up after a squash merge', () => {
+    const commit = (dir: string, file: string, content: string | Buffer, message: string) => {
+      writeFileSync(path.join(dir, file), content)
+      git(dir, 'add', '.')
+      git(dir, 'commit', '-q', '-m', message)
+    }
+    /** A worktree with two commits, one of them to a file that main has too. */
+    const start = async () => {
+      const s = setup()
+      commit(s.repo, 'a.txt', 'one\ntwo\nthree\n', 'lines')
+      const made = await s.work.create(s.repo, 'feat')
+      commit(made.path, 'a.txt', 'one\nTWO\nthree\n', 'change')
+      commit(made.path, 'b.txt', 'æøå\r\nif x:\n  y\n', 'add')
+      const squash = () => {
+        git(s.repo, 'merge', '-q', '--squash', 'feat')
+        git(s.repo, 'commit', '-q', '-m', 'squashed in')
+        return git(s.repo, 'rev-parse', 'HEAD')
+      }
+      return { ...s, made, squash }
+    }
+    const named = (sha: string, into = 'main') => `Squash-merged into ${into} as ${sha.slice(0, 8)}.`
+    const lost = (n: number) => `${n} commit${n === 1 ? '' : 's'} on feat ${n === 1 ? 'is' : 'are'} not in main and will be lost.`
+
+    it('names the squash commit and does not warn', async () => {
+      const { work, made, squash } = await start()
+      const sha = squash()
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [], notes: [named(sha)] })
+    })
+
+    it('finds it when the base has changed the same lines since, and deletes the branch', async () => {
+      const { repo, work, item, made, squash } = await start()
+      const sha = squash()
+      commit(repo, 'a.txt', 'one\nsomething else\nthree\n', 'later')
+      commit(repo, 'c.txt', 'c\n', 'later still')
+      // Merging it would conflict now, so only the squash commit tells.
+      expect(await item('feat')).toMatchObject({ state: 'ready', ahead: 0, squash: { into: 'main', commit: sha } })
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [], notes: [named(sha)] })
+      await work.cleanup(made.key, false)
+      expect(existsSync(made.path)).toBe(false)
+      expect(git(repo, 'branch', '--list', 'feat')).toBe('')
+    })
+
+    it('finds it when the base was merged into the branch first', async () => {
+      const { repo, work, made, squash } = await start()
+      commit(repo, 'c.txt', 'c\n', 'meanwhile')
+      git(made.path, 'merge', '-q', '--no-edit', 'main')
+      const sha = squash()
+      commit(repo, 'a.txt', 'one\nsomething else\nthree\n', 'later')
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [], notes: [named(sha)] })
+    })
+
+    it('finds it on the remote when the local base is behind', async () => {
+      const { repo, work, made, squash } = await start()
+      const before = git(repo, 'rev-parse', 'HEAD')
+      const sha = squash()
+      commit(repo, 'a.txt', 'one\nsomething else\nthree\n', 'later')
+      git(repo, 'remote', 'add', 'origin', repo)
+      git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+      git(repo, 'reset', '-q', '--hard', before)
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [], notes: [named(sha, 'origin/main')] })
+    })
+
+    it('warns about a commit made after the squash, also one that only changes whitespace', async () => {
+      const { work, made, squash } = await start()
+      squash()
+      commit(made.path, 'b.txt', 'æøå\r\nif x:\n    y\n', 'reindent')
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [lost(3)], notes: [] })
+      commit(made.path, 'd.txt', 'd\n', 'more')
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [lost(4)], notes: [] })
+    })
+
+    it('warns when the branch is not merged', async () => {
+      const { repo, work, made } = await start()
+      commit(repo, 'c.txt', 'c\n', 'meanwhile')
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [lost(2)], notes: [] })
+    })
+
+    it('warns when a conflict was resolved in the squash', async () => {
+      const { repo, work, made } = await start()
+      commit(repo, 'a.txt', 'one\nzwei\nthree\n', 'meanwhile')
+      expect(() => git(repo, 'merge', '-q', '--squash', 'feat')).toThrow()
+      commit(repo, 'a.txt', 'one\nTWO zwei\nthree\n', 'squashed in')
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [lost(2)], notes: [] })
+    })
+
+    it('still warns about uncommitted files', async () => {
+      const { repo, work, made, squash } = await start()
+      const sha = squash()
+      commit(repo, 'a.txt', 'one\nsomething else\nthree\n', 'later')
+      writeFileSync(path.join(made.path, 'new.txt'), 'new\n')
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: ['1 uncommitted file will be lost.'], notes: [named(sha)] })
+      await expect(work.cleanup(made.key, false)).rejects.toThrow(/uncommitted/)
+    })
+
+    it('requires binary files to be the same', async () => {
+      const { repo, work, made, squash } = await start()
+      commit(made.path, 'x.bin', Buffer.from([0, 1, 2, 255]), 'binary')
+      const sha = squash()
+      commit(repo, 'a.txt', 'one\nsomething else\nthree\n', 'later')
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [], notes: [named(sha)] })
+      commit(made.path, 'x.bin', Buffer.from([0, 1, 3, 255]), 'other binary')
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [lost(4)], notes: [] })
+    })
+
+    it('warns when the check fails', async () => {
+      const { repo, work, made, squash } = await start()
+      squash()
+      commit(repo, 'a.txt', 'one\nsomething else\nthree\n', 'later')
+      // Reading the base's patches now fails; counting its commits does not.
+      const blob = git(repo, 'rev-parse', 'HEAD:a.txt')
+      rmSync(path.join(repo, '.git', 'objects', blob.slice(0, 2), blob.slice(2)), { force: true })
+      expect(await work.cleanupPlan(made.key)).toMatchObject({ losses: [lost(2)], notes: [] })
+    })
+  })
+
   it('removes unmerged work only when told to', async () => {
     const { repo, work } = setup()
     const made = await work.create(repo, 'throwaway')
@@ -332,6 +475,59 @@ describe('a worktree from start to cleanup', () => {
     await expect(work.cleanup(made.key, true)).rejects.toThrow(/agent is working/)
     await expect(work.commit(made.key, 'claude')).rejects.toThrow(/agent is working/)
     expect(existsSync(made.path)).toBe(true)
+  })
+
+  it('asks git about merges only when a branch or its base moved', async () => {
+    const { repo, work, item } = setup()
+    const made = await work.create(repo, 'cached')
+    writeFileSync(path.join(made.path, 'b.txt'), 'b\n')
+    git(made.path, 'add', '.')
+    git(made.path, 'commit', '-q', '-m', 'b')
+    expect(await item('cached')).toMatchObject({ state: 'pending-merge', ahead: 1 })
+
+    const ran: string[] = []
+    const scanGit = (work as any).scanGit
+    ;(work as any).scanGit = (cwd: string, args: string[]) => (ran.push(args[0]), scanGit(cwd, args))
+    expect(await item('cached')).toMatchObject({ state: 'pending-merge', ahead: 1 })
+    expect(ran.filter((c) => ['rev-list', 'merge-tree', 'reflog', 'remote', 'symbolic-ref'].includes(c))).toEqual([])
+    expect(ran).toContain('status')
+
+    // The base moves: the merge is checked again, and found; whether the branch was ever committed to is new.
+    git(repo, 'merge', '-q', '--no-edit', 'cached')
+    expect(await item('cached')).toMatchObject({ state: 'ready', ahead: 0 })
+    expect(ran).toContain('reflog')
+  })
+
+  it('sees a branch made again at the same commit as new', async () => {
+    const { repo, work, item } = setup()
+    const made = await work.create(repo, 'again')
+    writeFileSync(path.join(made.path, 'b.txt'), 'b\n')
+    git(made.path, 'add', '.')
+    git(made.path, 'commit', '-q', '-m', 'b')
+    git(repo, 'merge', '-q', '--ff-only', 'again')
+    expect(await item('again')).toMatchObject({ state: 'ready' })
+    await work.cleanup(made.key, false)
+    // Made from main, which is now at the commit the old branch had.
+    await work.create(repo, 'again')
+    expect(await item('again')).toMatchObject({ state: 'new' })
+  })
+
+  it('shows what an action changed, also when a scan began before it', async () => {
+    const { repo, work } = setup()
+    const before = work.overview()
+    await work.create(repo, 'during')
+    await before
+    expect((await work.overview()).items.map((i) => i.name)).toEqual(['during'])
+  })
+
+  it('sends the repos it has read while a scan is under way', async () => {
+    const { repo, work } = setup()
+    await work.create(repo, 'shown')
+    const sent: string[][] = []
+    work.on('overview', (ov) => sent.push(ov.items.map((i) => i.name)))
+    await work.overview()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(sent.at(-1)).toEqual(['shown'])
   })
 
   it('finds the folder to open without reading the repos again', async () => {
