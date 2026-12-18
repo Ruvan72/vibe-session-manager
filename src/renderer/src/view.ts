@@ -332,7 +332,7 @@ export function workDetail(i: WorkItem): string {
     case 'unpushed':
       return `${count(i.toPush ?? 0, 'commit')} to push`
     case 'ready':
-      return `Everything is in ${base}`
+      return i.squash ? `Squash-merged into ${i.squash.into} as ${i.squash.commit.slice(0, 8)}` : `Everything is in ${base}`
   }
 }
 

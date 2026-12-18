@@ -50,6 +50,40 @@ async function tryGit(cwd: string, args: string[], timeout?: number, log?: Comma
   }
 }
 
+/**
+ * How a scan runs git: returns the output, or null when it fails. With exit1, an exit code of 1 counts as
+ * an answer, not a failure, as it is for `merge-tree` on conflicts.
+ */
+type ReadGit = (cwd: string, args: string[], exit1?: boolean) => Promise<string | null>
+
+const readGit: ReadGit = (cwd, args, exit1 = false) =>
+  new Promise((resolve) => {
+    execFile('git', ['--no-optional-locks', ...args], { cwd, windowsHide: true, timeout: 30_000, maxBuffer: 32 * 1024 * 1024, env: GIT_ENV }, (err, stdout) => {
+      resolve(!err || (exit1 && err.code === 1 && !err.killed) ? stdout : null)
+    })
+  })
+
+/**
+ * Runs at most n of the functions given to it at a time; the others wait their turn, oldest first.
+ * Starting git is slow on Windows, and many at once slow the whole machine down.
+ */
+export function limiter(n: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  let active = 0
+  const waiting: (() => void)[] = []
+  return async (fn) => {
+    // A function that ends hands its slot straight to the next one waiting.
+    if (active < n) active++
+    else await new Promise<void>((resolve) => waiting.push(resolve))
+    try {
+      return await fn()
+    } finally {
+      const next = waiting.shift()
+      if (next) next()
+      else active--
+    }
+  }
+}
+
 /** Runs a program that is not git and returns what it printed, or null when it fails. With a log, it is written there. */
 function tryRun(cwd: string, bin: string, args: string[], timeout = 30_000, log?: CommandLog): Promise<string | null> {
   const started = Date.now()
@@ -517,6 +551,8 @@ interface WorkEvents {
   run: [WorkRun | null]
   /** Something changed on disk; the overview should be read again. */
   changed: []
+  /** What the tab shows, while a scan is under way: the repos read so far, and the others as last read. */
+  overview: [WorkOverview]
 }
 
 /** What stands in the way of removing a worktree. */
@@ -567,10 +603,99 @@ function isRepoRoot(dir: string): boolean {
   }
 }
 
-/** Whether merging head into base would leave base's files as they are. */
-async function addsNothing(repoPath: string, base: string, head: string): Promise<boolean> {
-  const [tree, baseTree] = await Promise.all([tryGit(repoPath, ['merge-tree', '--write-tree', base, head]), tryGit(repoPath, ['rev-parse', `${base}^{tree}`])])
-  return !!tree && !!baseTree && tree.split(/\r?\n/)[0].trim() === baseTree.trim()
+/** Whether merging head into base would leave base's files as they are; null when git could not tell. */
+async function addsNothing(g: ReadGit, repoPath: string, base: string, head: string): Promise<boolean | null> {
+  // merge-tree exits with 1 on conflicts, which also means the branch adds something; other failures are no answer.
+  const [tree, baseTree] = await Promise.all([g(repoPath, ['merge-tree', '--write-tree', base, head], true), g(repoPath, ['rev-parse', `${base}^{tree}`])])
+  const merged = tree?.split(/\r?\n/)[0].trim()
+  if (!merged || !baseTree) return null
+  return merged === baseTree.trim()
+}
+
+/** The same options for both sides of a comparison, so no setting or external diff tool makes them differ. */
+const PATCH_ARGS = ['-p', '--full-index', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--ignore-submodules=none']
+
+/**
+ * Pipes the patches a git command prints into `git patch-id`, as raw bytes: decoding them on the way would
+ * change the ids. Returns [patch id, commit] pairs, or null when either command fails.
+ * --verbatim is --stable that also counts whitespace, so a commit that only reindents is not overlooked.
+ */
+function patchIds(cwd: string, args: string[], timeout = 30_000): Promise<[string, string][] | null> {
+  return new Promise((resolve) => {
+    const opts = { cwd, windowsHide: true, timeout, env: GIT_ENV }
+    const from = spawn('git', ['--no-optional-locks', ...args], { ...opts, stdio: ['ignore', 'pipe', 'ignore'] })
+    const to = spawn('git', ['patch-id', '--verbatim'], { ...opts, stdio: ['pipe', 'pipe', 'ignore'] })
+    let out = ''
+    let left = 2
+    const fail = () => {
+      resolve(null)
+      from.kill()
+      to.kill()
+    }
+    const ended = (code: number | null) => {
+      if (code !== 0) return fail()
+      if (--left) return
+      resolve(out.split(/\r?\n/).flatMap((l) => {
+        const [id, commit] = l.trim().split(' ')
+        return id && commit ? [[id, commit] as [string, string]] : []
+      }))
+    }
+    for (const p of [from, to]) p.on('error', fail).on('close', ended)
+    // patch-id may be gone before everything is written to it; its exit code tells.
+    to.stdin.on('error', () => {})
+    to.stdout.setEncoding('utf8').on('data', (d: string) => (out += d))
+    from.stdout.pipe(to.stdin)
+  })
+}
+
+/**
+ * The commit on target that has all of head's changes since they parted, as a squash merge makes it. Null when
+ * there is none, when head has no commits of its own, and when git could not tell.
+ */
+async function findSquash(g: ReadGit, patches: typeof patchIds, repoPath: string, target: string, head: string): Promise<string | null> {
+  const base = (await g(repoPath, ['merge-base', target, head]))?.trim()
+  if (!base || base === head) return null
+  const own = await patches(repoPath, ['diff', ...PATCH_ARGS, base, head])
+  // No id means no changes, which matches nothing.
+  if (own?.length !== 1) return null
+  const there = await patches(repoPath, ['log', '--format=%H', '--no-merges', ...PATCH_ARGS, `${base}..${target}`])
+  const matches = (there ?? []).filter(([id]) => id === own[0][0]).map(([, commit]) => commit)
+  if (!matches.length) return null
+
+  // A patch says only that a binary file changed, so those must be the same file in both commits.
+  const stat = await g(repoPath, ['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', base, head])
+  if (stat === null) return null
+  const binary = stat.split('\0').flatMap((l) => (l.startsWith('-\t-\t') ? [l.slice(4)] : []))
+  if (!binary.length) return matches[0]
+  for (const commit of matches) {
+    const differ = await g(repoPath, ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', commit, head])
+    if (differ === null) continue
+    const names = new Set(differ.split('\0'))
+    if (!binary.some((f) => names.has(f))) return commit
+  }
+  return null
+}
+
+/** When a file was last changed, or -1 when it is not there. */
+function mtime(file: string): number {
+  try {
+    return statSync(file).mtimeMs
+  } catch {
+    return -1
+  }
+}
+
+/** Scans run this many git processes at a time. */
+const SCAN_GIT_AT_ONCE = 4
+/** Results kept per cache; past this the cache starts over. */
+const CACHE_MAX = 2000
+
+interface MergeState {
+  merged: boolean
+  /** The fewest commits the branch has that a base has not. */
+  least: number | null
+  /** The squash commit that has the branch's changes, and which of the bases it is on. */
+  squash: { base: number; commit: string } | null
 }
 
 interface RepoScan {
@@ -604,6 +729,28 @@ export class WorkManager extends EventEmitter<WorkEvents> {
   private prs = new Map<string, WorkPr>()
   /** Where each run is in the command log. */
   private sections = new WeakMap<WorkRun, LogSection>()
+  /** Keeps the git a scan runs to a few processes at a time. Actions do not wait for it. */
+  private scanSlots = limiter(SCAN_GIT_AT_ONCE)
+  private readonly scanGit: ReadGit = (cwd, args, exit1) => this.scanSlots(() => readGit(cwd, args, exit1))
+  /** Counts what the app changed on disk, so a scan that began before a change is not taken as showing it. */
+  private changes = 0
+  /** The count of changes when the running scan began. */
+  private scanFrom = 0
+  /** The order in which repo reads began; a read only replaces one that began before it. */
+  private readSeq = 0
+  private readAt = new Map<string, number>()
+  /**
+   * "<repo key>|<head>|<base commits>" → whether the branch is merged, and the fewest commits it has that a
+   * base has not. It cannot change while those commits are the same, so git is asked only when one moved.
+   */
+  private merges = new Map<string, MergeState>()
+  /** "<repo key>|<branch>|<head>|<time its reflog last changed>" → whether the branch was ever committed to. */
+  private committed = new Map<string, boolean>()
+  /** Per repo: its remote and the remote's default branch, read again when .git/config or the remote's HEAD changes. */
+  private remotes = new Map<string, { stamp: string; remotes: string[]; originHead: string | null }>()
+  /** The repos of the last scan, in the order the tab lists them. */
+  private order: string[] = []
+  private overviewTimer: NodeJS.Timeout | null = null
 
   constructor(deps: WorkDeps) {
     super()
@@ -730,9 +877,71 @@ export class WorkManager extends EventEmitter<WorkEvents> {
     return out.slice(0, 40)
   }
 
+  /** The repo's remotes and the branch origin/HEAD points at. Only read with git when its config or that ref changed. */
+  private async remoteInfo(repoPath: string, g: ReadGit): Promise<{ remotes: string[]; originHead: string | null }> {
+    const key = pathKey(repoPath)
+    const headFile = mtime(path.join(repoPath, '.git', 'refs', 'remotes', 'origin', 'HEAD'))
+    const stamp = `${mtime(path.join(repoPath, '.git', 'config'))}|${headFile}`
+    const known = this.remotes.get(key)
+    if (known?.stamp === stamp) return known
+    const [remotesText, originHead] = await Promise.all([g(repoPath, ['remote']), g(repoPath, ['symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD'])])
+    const info = { remotes: (remotesText ?? '').split(/\r?\n/).filter(Boolean), originHead: originHead?.trim() || null }
+    // No origin/HEAD is only kept when its file is not there either; otherwise git failed, and is asked again.
+    // A repo that keeps its refs in a reftable has no such file, and is asked every time.
+    const reftable = existsSync(path.join(repoPath, '.git', 'reftable'))
+    if (remotesText !== null && !reftable && (info.originHead || headFile < 0)) this.remotes.set(key, { stamp, ...info })
+    return info
+  }
+
+  /**
+   * Whether head is merged into one of the bases (commits, the local branch first, then the remote's copy),
+   * and the fewest commits of head that a base does not have. Remembered for these exact commits.
+   */
+  private async mergeState(repoPath: string, head: string, bases: string[], g: ReadGit): Promise<MergeState> {
+    const key = `${pathKey(repoPath)}|${head}|${bases.join(',')}`
+    const known = this.merges.get(key)
+    if (known) return known
+    let merged = false
+    let least: number | null = null
+    let squash: MergeState['squash'] = null
+    let unsure = false
+    // Two processes in one slot, as one waits for the other.
+    const patches: typeof patchIds = g === this.scanGit ? (...a) => this.scanSlots(() => patchIds(...a)) : patchIds
+    for (const [i, base] of bases.entries()) {
+      const count = base === head ? 0 : Number((await g(repoPath, ['rev-list', '--count', `${base}..${head}`]))?.trim() ?? NaN)
+      if (!Number.isFinite(count)) {
+        unsure = true
+        continue
+      }
+      least = least === null ? count : Math.min(least, count)
+      // A squash commit is looked for first. It is still found when the base has changed the same lines since.
+      // When that check fails it counts as not found, and is not repeated until a commit moves: it can be slow.
+      const commit = count ? await findSquash(g, patches, repoPath, base, head) : null
+      if (commit) {
+        squash = { base: i, commit }
+        merged = true
+        break
+      }
+      // Merging it would change nothing: the base has its changes in some other way.
+      const same = count === 0 || (await addsNothing(g, repoPath, base, head))
+      if (same === null) unsure = true
+      if (same) {
+        merged = true
+        break
+      }
+    }
+    const result = { merged, least, squash }
+    // What git failed to answer is asked again next time.
+    if (!unsure) {
+      if (this.merges.size >= CACHE_MAX) this.merges.clear()
+      this.merges.set(key, result)
+    }
+    return result
+  }
+
   /** Reads one repo: its checkouts, and where its own folder and each linked worktree stand. */
-  private async scanRepo(repoPath: string): Promise<RepoScan | null> {
-    const listed = await tryGit(repoPath, ['worktree', 'list', '--porcelain'])
+  private async scanRepo(repoPath: string, g: ReadGit = readGit): Promise<RepoScan | null> {
+    const listed = await g(repoPath, ['worktree', 'list', '--porcelain'])
     if (listed === null) return null
     const worktrees = parseWorktreeList(listed)
     const repoName = path.basename(repoPath)
@@ -742,10 +951,9 @@ export class WorkManager extends EventEmitter<WorkEvents> {
     const linked = worktrees.slice(1).filter((w) => !w.bare)
     if (!own && !linked.length) return { repo, items: [], root: null, worktrees, remote: null }
 
-    const [refsText, remotesText, originHead] = await Promise.all([
-      tryGit(repoPath, ['for-each-ref', '--format=%(refname)%09%(objectname)%09%(committerdate:unix)', 'refs/heads', 'refs/remotes']),
-      tryGit(repoPath, ['remote']),
-      tryGit(repoPath, ['symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD'])
+    const [refsText, { remotes, originHead }] = await Promise.all([
+      g(repoPath, ['for-each-ref', '--format=%(refname)%09%(objectname)%09%(committerdate:unix)', 'refs/heads', 'refs/remotes']),
+      this.remoteInfo(repoPath, g)
     ])
     const refs = new Map<string, { sha: string; at: number }>()
     for (const line of (refsText ?? '').split(/\r?\n/)) {
@@ -756,7 +964,6 @@ export class WorkManager extends EventEmitter<WorkEvents> {
       .filter(([name]) => name.startsWith('refs/heads/'))
       .sort((a, b) => b[1].at - a[1].at)
       .map(([name]) => name.slice('refs/heads/'.length))
-    const remotes = (remotesText ?? '').split(/\r?\n/).filter(Boolean)
     const remote = remotes.includes('origin') ? 'origin' : (remotes[0] ?? null)
     const defaultBase = originHead?.trim().replace(/^origin\//, '') || repo.branch || (refs.has('refs/heads/main') ? 'main' : refs.has('refs/heads/master') ? 'master' : null)
     // The repo's own folder is not on the default branch when it is the one with work to merge, so its
@@ -774,7 +981,7 @@ export class WorkManager extends EventEmitter<WorkEvents> {
       const cacheKey = `${pathKey(repoPath)}|${branch}`
       let from = this.origins.get(cacheKey)
       if (from === undefined) {
-        const log = (cwd: string, ref: string) => tryGit(cwd, ['reflog', 'show', '--format=%H%x09%gs', ref])
+        const log = (cwd: string, ref: string) => g(cwd, ['reflog', 'show', '--format=%H%x09%gs', ref])
         // A linked worktree has a HEAD log of its own; the branch may have been made in either folder.
         const [branchLog, headLog, repoHeadLog] = await Promise.all([log(repoPath, `refs/heads/${branch}`), log(dir, 'HEAD'), pathKey(dir) === pathKey(repoPath) ? null : log(repoPath, 'HEAD')])
         from = createdFrom(branchLog ?? '', `${headLog ?? ''}\n${repoHeadLog ?? ''}`, branch)
@@ -788,7 +995,7 @@ export class WorkManager extends EventEmitter<WorkEvents> {
     const read = async (w: WorktreeEntry, root: boolean): Promise<WorkItem> => {
       const key = pathKey(w.path)
       const exists = !w.prunable && existsSync(w.path)
-      const status = exists ? parseStatus((await tryGit(w.path, ['status', '--porcelain=v2', '--branch'])) ?? '') : null
+      const status = exists ? parseStatus((await g(w.path, ['status', '--porcelain=v2', '--branch'])) ?? '') : null
       const branch = w.branch
       const head = (branch && refs.get(`refs/heads/${branch}`)?.sha) || w.head
       // The base is where the branch came from: what the app recorded when it made the worktree, else
@@ -797,26 +1004,39 @@ export class WorkManager extends EventEmitter<WorkEvents> {
       const fallback = root ? ownBase : defaultBase
       const base = recorded ?? (branch && exists ? await origin(branch, w.path) : null) ?? (fallback !== branch ? fallback : null)
 
-      // Merged when the base (here, or on the remote as last fetched) has every commit, or when merging
-      // the branch into it would change nothing, which is how a squash merge shows.
+      // Merged when the base (here, or on the remote as last fetched) has every commit, or when it has
+      // a squash commit of the branch, or when merging the branch into it would change nothing.
       let merged = false
       let least: number | null = null
+      let squash: WorkItem['squash'] = null
       if (head && base) {
-        const candidates = [`refs/heads/${base}`, ...(remote ? [`refs/remotes/${remote}/${base}`] : [])].filter((r) => refs.has(r))
-        for (const cand of candidates) {
-          const count = refs.get(cand)!.sha === head ? 0 : Number((await tryGit(repoPath, ['rev-list', '--count', `${cand}..${head}`]))?.trim() ?? NaN)
-          if (!Number.isFinite(count)) continue
-          least = least === null ? count : Math.min(least, count)
-          if (count === 0 || (await addsNothing(repoPath, cand, head))) {
-            merged = true
-            break
-          }
+        const candidates = [{ name: base, ref: `refs/heads/${base}` }, ...(remote ? [{ name: `${remote}/${base}`, ref: `refs/remotes/${remote}/${base}` }] : [])].flatMap(({ name, ref }) => {
+          const sha = refs.get(ref)?.sha
+          return sha ? [{ name, sha }] : []
+        })
+        if (candidates.length) {
+          const found = await this.mergeState(repoPath, head, candidates.map((c) => c.sha), g)
+          ;({ merged, least } = found)
+          if (found.squash) squash = { into: candidates[found.squash.base].name, commit: found.squash.commit }
         }
       }
       const ahead = merged ? 0 : (least ?? 0)
       // A branch that was only ever created has one reflog entry.
-      let everCommitted = false
-      if (merged && branch && !root) everCommitted = ((await tryGit(repoPath, ['reflog', 'show', '--format=%h', `refs/heads/${branch}`])) ?? '').split(/\r?\n/).filter(Boolean).length > 1
+      let everCommitted = !!squash
+      if (merged && !squash && branch && !root && head) {
+        // With the time the reflog changed: a branch deleted and made again at the same commit starts a new one.
+        const cacheKey = `${pathKey(repoPath)}|${branch}|${head}|${mtime(path.join(repoPath, '.git', 'logs', 'refs', 'heads', ...branch.split('/')))}`
+        const known = this.committed.get(cacheKey)
+        if (known !== undefined) everCommitted = known
+        else {
+          const reflog = await g(repoPath, ['reflog', 'show', '--format=%h', `refs/heads/${branch}`])
+          everCommitted = (reflog ?? '').split(/\r?\n/).filter(Boolean).length > 1
+          if (reflog !== null) {
+            if (this.committed.size >= CACHE_MAX) this.committed.clear()
+            this.committed.set(cacheKey, everCommitted)
+          }
+        }
+      }
       const here = sessions.filter((s) => s.in === key)
       const busy = here.some((s) => s.status === 'busy')
       const changed = status?.changed ?? 0
@@ -833,6 +1053,7 @@ export class WorkManager extends EventEmitter<WorkEvents> {
         state,
         changed,
         ahead,
+        squash,
         locked: w.locked,
         toPush: status?.toPush ?? null,
         hasRemote: !!remote,
@@ -848,12 +1069,27 @@ export class WorkManager extends EventEmitter<WorkEvents> {
 
   private scanning: Promise<void> | null = null
 
-  private async scanAll(): Promise<void> {
+  /**
+   * Reads every repo again, a few git processes at a time. Each repo replaces its last scan as soon as it
+   * is read, and the tab is sent what is known so far. A call while a scan is under way waits for that
+   * one; with again, it waits for it and then scans anew, for when what changed came after it started.
+   */
+  private async scanAll(again = false): Promise<void> {
+    // A scan that began before the app last changed something would not show the change.
+    if (this.scanning && (again || this.scanFrom < this.changes)) await this.scanning.catch(() => {})
     this.scanning ??= (async () => {
+      this.scanFrom = this.changes
       try {
         const paths = this.repoPaths()
-        const results = await Promise.all(paths.map((p) => this.scanRepo(p)))
-        this.scans = new Map(results.flatMap((r) => (r ? [[pathKey(r.repo.path), r] as const] : [])))
+        this.order = paths.map((p) => pathKey(p))
+        const keep = new Set(this.order)
+        for (const k of [...this.scans.keys()]) if (!keep.has(k)) this.scans.delete(k)
+        await Promise.all(
+          paths.map(async (p) => {
+            await this.readRepo(p, this.scanGit)
+            this.sendOverview()
+          })
+        )
       } finally {
         this.scanning = null
       }
@@ -861,9 +1097,61 @@ export class WorkManager extends EventEmitter<WorkEvents> {
     await this.scanning
   }
 
+  /**
+   * Reads one repo and keeps the result, unless a read of it that began later has been kept already, as
+   * happens when an action reads its repo while a slower scan is under way.
+   */
+  private async readRepo(repoPath: string, g?: ReadGit): Promise<RepoScan | null> {
+    const key = pathKey(repoPath)
+    const at = ++this.readSeq
+    const scan = await this.scanRepo(repoPath, g)
+    if ((this.readAt.get(key) ?? 0) < at) {
+      this.readAt.set(key, at)
+      if (scan) this.scans.set(key, scan)
+      else this.scans.delete(key)
+    }
+    return scan
+  }
+
+  /** Something on disk changed: through the app, or by an agent that finished a turn. The tab reads it again. */
+  markChanged(): void {
+    this.changes++
+    this.emit('changed')
+  }
+
+  /** Sends what the tab shows, at most every so often while a scan reads one repo after another. */
+  private sendOverview(): void {
+    this.overviewTimer ??= setTimeout(() => {
+      this.overviewTimer = null
+      // Not before the agents and gh are looked up, or the tab would show them missing for a moment.
+      if (this.agents && this.gh) this.emit('overview', this.view())
+    }, 150)
+    this.overviewTimer.unref?.()
+  }
+
+  /** What the tab shows, from the last scans; the agents and gh as last looked up. */
+  private view(): WorkOverview {
+    const agents = this.agents?.list ?? []
+    const rank = (k: string) => this.order.indexOf(k) + 1 || this.order.length + 1
+    const scans = [...this.scans].sort((a, b) => rank(a[0]) - rank(b[0])).map(([, s]) => s)
+    const lastRepo = this.state.lastRepo && this.scans.has(pathKey(this.state.lastRepo)) ? this.state.lastRepo : null
+    return {
+      agents,
+      agent: this.state.agent && agents.includes(this.state.agent) ? this.state.agent : (agents[0] ?? null),
+      gh: this.gh?.ok ?? false,
+      repos: scans.map((s) => s.repo),
+      lastRepo,
+      items: scans.flatMap((s) => s.items),
+      journal: this.readJournal(),
+      setup: this.state.setup,
+      run: this.run
+    }
+  }
+
   /** Everything the tab shows. With fetch, asks each repo's remote first, so merges done elsewhere show. */
   async overview(opts: { fetch?: boolean } = {}): Promise<WorkOverview> {
     if (opts.fetch) {
+      // Which repos have work and a remote; the last scan may be older than a worktree made outside the app.
       await this.scanAll()
       const withRemote = [...this.scans.values()].filter((s) => s.remote && s.items.length)
       const gh = withRemote.length > 0 && (await this.hasGh())
@@ -874,31 +1162,18 @@ export class WorkManager extends EventEmitter<WorkEvents> {
         if (gh) await this.readPrs(s.repo.path)
       }
     }
-    await this.scanAll()
-    const agents = await this.installedAgents()
-    const scans = [...this.scans.values()]
-    const lastRepo = this.state.lastRepo && this.scans.has(pathKey(this.state.lastRepo)) ? this.state.lastRepo : null
-    return {
-      agents,
-      agent: this.state.agent && agents.includes(this.state.agent) ? this.state.agent : (agents[0] ?? null),
-      gh: await this.hasGh(),
-      repos: scans.map((s) => s.repo),
-      lastRepo,
-      items: scans.flatMap((s) => s.items),
-      journal: this.readJournal(),
-      setup: this.state.setup,
-      run: this.run
-    }
+    // After a fetch, a scan that started before it would not show what it brought.
+    await Promise.all([this.scanAll(!!opts.fetch), this.installedAgents(), this.hasGh()])
+    return this.view()
   }
 
   /** The item as it is right now; actions never trust what the window last showed. */
   private async fresh(key: string): Promise<{ item: WorkItem; scan: RepoScan }> {
     const known = [...this.scans.values()].find((s) => s.root?.key === key || s.items.some((i) => i.key === key))
-    const scan = known ? await this.scanRepo(known.repo.path) : null
+    const scan = known ? await this.readRepo(known.repo.path) : null
     // The repo's own folder is still there after its last work is committed or pushed, when the list drops it.
     const item = scan?.items.find((i) => i.key === key) ?? (scan?.root?.key === key ? scan.root : undefined)
     if (!scan || !item) throw new Error('This worktree is no longer there.')
-    this.scans.set(pathKey(scan.repo.path), scan)
     return { item, scan }
   }
 
@@ -1083,11 +1358,10 @@ export class WorkManager extends EventEmitter<WorkEvents> {
     this.state.setup = { copyEnv: !!opts.copyEnv, deps: opts.deps, prisma: !!opts.prisma }
     this.rememberRepo(repoPath)
     this.journal({ action: 'create', repo: path.basename(repoPath), repoPath, worktree: name, branch: name, base, ok: true, detail: brought.join(', ') || undefined, log: section.id })
-    const scan = await this.scanRepo(repoPath)
-    if (scan) this.scans.set(pathKey(repoPath), scan)
+    const scan = await this.readRepo(repoPath)
     const item = scan?.items.find((i) => i.branch === name)
     if (!item) throw new Error('The worktree was created, but git does not list it.')
-    this.emit('changed')
+    this.markChanged()
     return item
   }
 
@@ -1131,7 +1405,7 @@ export class WorkManager extends EventEmitter<WorkEvents> {
     if (this.emitTimer) clearTimeout(this.emitTimer)
     this.emitTimer = null
     this.emit('run', { ...run })
-    this.emit('changed')
+    this.markChanged()
   }
 
   /**
@@ -1363,7 +1637,8 @@ export class WorkManager extends EventEmitter<WorkEvents> {
     else if (item.locked && item.state !== 'orphaned') plan.blocked = 'Git has this worktree locked, which an agent does while it runs in it. Close that session first.'
     if (item.changed) plan.losses.push(`${plural(item.changed, 'uncommitted file')} will be lost.`)
     const unmerged = item.state === 'pending-merge' || (item.state === 'uncommitted' && item.ahead > 0) || (item.state === 'orphaned' && item.ahead > 0)
-    if (unmerged && item.branch) {
+    if (item.squash) plan.notes.push(`Squash-merged into ${item.squash.into} as ${item.squash.commit.slice(0, 8)}.`)
+    else if (unmerged && item.branch) {
       const where = item.base ? `not in ${item.base}` : 'not merged anywhere'
       plan.losses.push(item.toPush === 0 ? `${plural(item.ahead, 'commit')} on ${item.branch} ${item.ahead === 1 ? 'is' : 'are'} ${where}. The branch stays on the remote.` : `${plural(item.ahead, 'commit')} on ${item.branch} ${item.ahead === 1 ? 'is' : 'are'} ${where} and will be lost.`)
     }
@@ -1406,9 +1681,8 @@ export class WorkManager extends EventEmitter<WorkEvents> {
     }
     await this.tryAct(item.repoPath, ['worktree', 'prune'])
     this.journalOf(item, 'cleanup', true, { detail: force && plan.losses.length ? 'discarded unmerged work' : undefined, log: section.id })
-    const scan = await this.scanRepo(item.repoPath)
-    if (scan) this.scans.set(pathKey(item.repoPath), scan)
-    this.emit('changed')
+    await this.readRepo(item.repoPath)
+    this.markChanged()
     return message + '.'
   }
 }

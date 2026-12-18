@@ -112,6 +112,7 @@ function start(): void {
     })
     work.on('run', (r) => win?.webContents.send('work-run', r))
     work.on('changed', () => win?.webContents.send('work-changed'))
+    work.on('overview', (ov) => win?.webContents.send('work-overview', ov))
     store.on('change', onSnapshot)
     store.on('archive', (s) => win?.webContents.send('archive-status', s))
     store.on('waiting', (s) => notify(s, s.reason || 'Waiting for you'))
@@ -340,8 +341,28 @@ function trayMenu(): Menu {
   ])
 }
 
+/** Each session's status at the last snapshot, to see when an agent finishes a turn. */
+let lastStatus = new Map<string, string>()
+let workChangedTimer: NodeJS.Timeout | null = null
+
+/**
+ * An agent that finishes a turn has usually changed files, so the Work tab reads its worktrees again.
+ * A busy session that is gone from the list has finished too. Agents that finish close together make one read.
+ */
+function noticeFinishedTurns(snap: Snapshot): void {
+  const now = new Map(snap.sessions.map((s) => [s.id, s.status]))
+  const finished = [...lastStatus].some(([id, status]) => status === 'busy' && now.get(id) !== 'busy')
+  lastStatus = now
+  if (!finished || workChangedTimer) return
+  workChangedTimer = setTimeout(() => {
+    workChangedTimer = null
+    work?.markChanged()
+  }, 3000)
+}
+
 function onSnapshot(snap: Snapshot): void {
   lastSnap = snap
+  noticeFinishedTurns(snap)
   if (!screenshotPath) setWorkingAnimation(snap.counts.green > 0)
   if (tray) {
     updateTrayImage()
