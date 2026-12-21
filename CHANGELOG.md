@@ -7,6 +7,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Changed
 
 - The buttons of a row on the Work tab show when you click the row, as the details of a session do, so the list is shorter. Double-click still opens the folder in the editor.
+- **Commit work** and **Push** on the Work tab ask before they run, as merge, pull request and cleanup already did.
 
 ### Fixed
 

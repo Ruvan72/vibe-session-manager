@@ -1167,6 +1167,15 @@ export class WorkManager extends EventEmitter<WorkEvents> {
     return this.view()
   }
 
+  /** The item as the last scan read it, to name it in a question. The action itself reads it again. */
+  known(key: string): WorkItem | null {
+    for (const s of this.scans.values()) {
+      const item = s.items.find((i) => i.key === key) ?? (s.root?.key === key ? s.root : null)
+      if (item) return item
+    }
+    return null
+  }
+
   /** The item as it is right now; actions never trust what the window last showed. */
   private async fresh(key: string): Promise<{ item: WorkItem; scan: RepoScan }> {
     const known = [...this.scans.values()].find((s) => s.root?.key === key || s.items.some((i) => i.key === key))

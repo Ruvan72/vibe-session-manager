@@ -565,6 +565,28 @@ function createWorktree(repoPath: string, name: string, raw: Partial<WorkCreateO
   })
 }
 
+/** Asks before an action of the Work tab is run. False when the answer is no. */
+async function sure(title: string, button: string, message: string, detail: string): Promise<boolean> {
+  const { response } = await dialog.showMessageBox({ type: 'question', buttons: [button, 'Cancel'], defaultId: 0, cancelId: 1, title, message, detail })
+  return response === 0
+}
+
+function commitWorktree(key: string, agent: WorkAgent): Promise<WorkResult> {
+  return workAction(async () => {
+    const item = work.known(key)
+    const name = agent === 'codex' ? 'Codex' : 'Claude Code'
+    const what = item ? (item.root ? `the repo folder of ${item.repo}` : item.name) : 'this worktree'
+    if (await sure('Commit work', 'Commit', `Are you sure you want ${name} to commit the work in ${what}?`, `${name} runs in the folder without a window, looks at the changes, stages them and commits. It is told not to push or change files.`)) await work.commit(key, agent)
+  })
+}
+
+function pushWorktree(key: string): Promise<WorkResult> {
+  return workAction(async () => {
+    const branch = work.known(key)?.branch
+    if (await sure('Push', 'Push', `Are you sure you want to push ${branch ?? 'this branch'}?`, "It is pushed to the repo's remote with git push -u. Others can see it from then on.")) await work.push(key)
+  })
+}
+
 function mergeWorktree(key: string, into?: string): Promise<WorkResult> {
   return workAction(async () => {
     const plan = await work.mergePlan(key, into)
@@ -797,8 +819,8 @@ function registerIpc(): void {
   ipcMain.handle('work-setup', (_e, repoPath: string) => work.setupInfo(String(repoPath)))
   ipcMain.handle('work-pick-repo', () => pickWorkRepo())
   ipcMain.handle('work-open', (_e, key: string) => workAction(async () => openWorktreeInEditor(await work.folderOf(String(key)))))
-  ipcMain.handle('work-commit', (_e, key: string, agent: WorkAgent) => workAction(() => work.commit(String(key), agent)))
-  ipcMain.handle('work-push', (_e, key: string) => workAction(() => work.push(String(key))))
+  ipcMain.handle('work-commit', (_e, key: string, agent: WorkAgent) => commitWorktree(String(key), agent))
+  ipcMain.handle('work-push', (_e, key: string) => pushWorktree(String(key)))
   ipcMain.handle('work-merge', (_e, key: string, into?: string) => mergeWorktree(String(key), typeof into === 'string' && into ? into : undefined))
   ipcMain.handle('work-pr', (_e, key: string) => prWorktree(String(key)))
   ipcMain.handle('work-cleanup', (_e, key: string) => cleanupWorktree(String(key)))

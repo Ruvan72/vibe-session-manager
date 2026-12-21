@@ -335,14 +335,14 @@ export function WorkView({ active, debug, now, onMessage }: Props) {
           <button
             className="primary"
             disabled={!agent || running || wait}
-            title={!agent ? 'Needs the claude or codex command on this machine' : (blocked ?? `${AGENT_NAME[agent]} looks at the changes, stages them and commits. It is told not to push or change files.`)}
+            title={!agent ? 'Needs the claude or codex command on this machine' : (blocked ?? `Asks first. ${AGENT_NAME[agent]} then looks at the changes, stages them and commits. It is told not to push or change files.`)}
             onClick={() => agent && void act(i.key, () => api.commitWork(i.key, agent))}
           >
             Commit work
           </button>
         )}
         {canPush && (
-          <button className={i.state === 'unpushed' ? 'primary' : ''} disabled={running || wait} title={blocked ?? `git push -u, so ${i.branch} is on the remote`} onClick={() => void act(i.key, () => api.pushWork(i.key))}>
+          <button className={i.state === 'unpushed' ? 'primary' : ''} disabled={running || wait} title={blocked ?? `Asks first, then git push -u, so ${i.branch} is on the remote`} onClick={() => void act(i.key, () => api.pushWork(i.key))}>
             Push
           </button>
         )}
