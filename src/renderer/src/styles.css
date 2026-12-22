@@ -1867,8 +1867,20 @@ h3 .label {
   border-radius: 8px;
 }
 
+.work-item {
+  cursor: pointer;
+}
+
 .work-item:hover {
   background: var(--bg-hover);
+}
+
+.work-item.open {
+  background: var(--bg-selected);
+}
+
+.work-item .chevron {
+  margin-top: 0;
 }
 
 .work-item .row-title {

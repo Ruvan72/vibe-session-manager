@@ -43,6 +43,7 @@ const api: Api = {
   getWork: (opts) => ipcRenderer.invoke('work-get', opts),
   onWorkRun: (cb) => listen('work-run', cb),
   onWorkChanged: (cb) => listen('work-changed', () => cb()),
+  onWorkOverview: (cb) => listen('work-overview', cb),
   createWork: (repoPath, name, opts) => ipcRenderer.invoke('work-create', repoPath, name, opts),
   getWorkSetup: (repoPath) => ipcRenderer.invoke('work-setup', repoPath),
   pickWorkRepo: () => ipcRenderer.invoke('work-pick-repo'),

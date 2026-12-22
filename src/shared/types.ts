@@ -266,6 +266,8 @@ export interface WorkItem {
   changed: number
   /** Commits that are not in the base branch. */
   ahead: number
+  /** The squash commit that has the branch's work, and the branch it is on (`main` or `origin/main`). */
+  squash: { into: string; commit: string } | null
   /** Commits not on the remote yet; null when the branch has never been pushed. */
   toPush: number | null
   hasRemote: boolean

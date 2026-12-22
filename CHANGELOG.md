@@ -4,9 +4,16 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Changed
+
+- The buttons of a row on the Work tab show when you click the row, as the details of a session do, so the list is shorter. Double-click still opens the folder in the editor.
+- **Commit work** and **Push** on the Work tab ask before they run, as merge, pull request and cleanup already did.
+
 ### Fixed
 
 - **Open** on the Work tab went through every repo and worktree again before it started the editor, which took several seconds. It now starts the editor right away.
+- The Work tab was slow to show and hard on the computer: every 20 seconds it started well over a hundred git processes at once. It now remembers what cannot have changed (whether a branch is merged, for the same commits; a repo's remote) and runs at most four git processes at a time, so a reread starts about a third as many. Each repo shows as soon as it is read. The tab rereads when it opens, when the window gets focus, after an action and when an agent finishes a turn, and otherwise every 3 minutes instead of every 20 seconds.
+- A squash-merged branch was shown as **Pending merge**, and **Clean up** warned that its commits would be lost, when the base branch had since changed the same lines. The Work tab now looks for the squash commit in the base branch, shows the worktree as **Ready for cleanup** and names the commit.
 
 ## [0.2.0] - 2026-11-12
 

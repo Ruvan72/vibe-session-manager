@@ -80,8 +80,10 @@ export interface Api {
   getWork(opts?: { fetch?: boolean }): Promise<WorkOverview>
   /** The commit, push or merge that is running, as its text grows; null when it is dismissed. */
   onWorkRun(cb: (run: WorkRun | null) => void): () => void
-  /** Worktrees changed on disk; read the overview again. */
+  /** Worktrees changed on disk, or an agent finished a turn; read the overview again. */
   onWorkChanged(cb: () => void): () => void
+  /** What the tab shows while a scan is under way, as each repo is read. */
+  onWorkOverview(cb: (ov: WorkOverview) => void): () => void
   /** Creates <repo>/.claude/worktrees/<name> on a new branch of that name, brings along what the options say, and opens the editor on it. */
   createWork(repoPath: string, name: string, opts: WorkCreateOptions): Promise<WorkResult>
   /** What the repo has that a new worktree can bring along: .env files, node_modules, an install command. */

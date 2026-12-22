@@ -13,7 +13,14 @@ const AGENT_NAME: Record<WorkAgent, string> = { claude: 'Claude', codex: 'Codex'
 const NO_SETUP: WorkSetupInfo = { envFiles: [], nodeModules: [], install: null, prisma: [] }
 const RUN_STATUS: Record<WorkRun['status'], string> = { running: 'Running…', ok: 'Done', failed: 'Failed', stopped: 'Stopped' }
 const PICK = '\u0000pick'
-const REFRESH_MS = 20_000
+/**
+ * Rereading every worktree is hard on the machine, so the list is mostly read again when something says
+ * it changed: an action, an agent finishing a turn, the window getting focus. This timer is for changes
+ * made by other programs while the window keeps focus.
+ */
+const REFRESH_MS = 3 * 60_000
+/** Getting focus again this soon after a read does not read again. */
+const FOCUS_QUIET_MS = 10_000
 
 /** A shape per state as well as a colour, like the session lights. */
 export function WorkStateIcon({ state }: { state: WorkState }) {
@@ -125,6 +132,9 @@ export function WorkView({ active, debug, now, onMessage }: Props) {
   const [mergeMenu, setMergeMenu] = useState<string | null>(null)
   /** Paths of the repos to show; none = all. */
   const [shown, setShown] = useState<string[]>([])
+  /** The row whose buttons show: one at a time, as the details of a session do. */
+  const [open, setOpen] = useState<string | null>(null)
+  const toggle = (key: string) => setOpen((k) => (k === key ? null : key))
   const runRef = useRef<HTMLPreElement>(null)
   const logRef = useRef<HTMLPreElement>(null)
   const nameRef = useRef<HTMLInputElement>(null)
@@ -133,14 +143,25 @@ export function WorkView({ active, debug, now, onMessage }: Props) {
   /** True while an accent or IME is composing a letter, which is adjusted when it is done. */
   const composingRef = useRef(false)
 
+  const lastLoadRef = useRef(0)
+  const activeRef = useRef(active)
+  activeRef.current = active
+
   const load = useCallback(async (fetch = false) => {
+    lastLoadRef.current = Date.now()
     const o = await api.getWork({ fetch })
     setOv(o)
     setRun(o.run)
   }, [])
 
   useEffect(() => {
-    const offs = [api.onWorkRun(setRun), api.onWorkChanged(() => void load())]
+    const offs = [
+      api.onWorkRun(setRun),
+      // Off screen, the list is read when the tab is opened again.
+      api.onWorkChanged(() => activeRef.current && void load()),
+      // The repos read so far in a scan that is under way; the rest stay as they were.
+      api.onWorkOverview((o) => setOv((prev) => (prev ? { ...prev, repos: o.repos, items: o.items, lastRepo: o.lastRepo } : o)))
+    ]
     return () => offs.forEach((off) => off())
   }, [load])
 
@@ -149,7 +170,7 @@ export function WorkView({ active, debug, now, onMessage }: Props) {
     if (!active) return
     void load()
     const timer = setInterval(() => void load(), REFRESH_MS)
-    const onFocus = () => void load()
+    const onFocus = () => Date.now() - lastLoadRef.current > FOCUS_QUIET_MS && void load()
     window.addEventListener('focus', onFocus)
     return () => {
       clearInterval(timer)
@@ -314,14 +335,14 @@ export function WorkView({ active, debug, now, onMessage }: Props) {
           <button
             className="primary"
             disabled={!agent || running || wait}
-            title={!agent ? 'Needs the claude or codex command on this machine' : (blocked ?? `${AGENT_NAME[agent]} looks at the changes, stages them and commits. It is told not to push or change files.`)}
+            title={!agent ? 'Needs the claude or codex command on this machine' : (blocked ?? `Asks first. ${AGENT_NAME[agent]} then looks at the changes, stages them and commits. It is told not to push or change files.`)}
             onClick={() => agent && void act(i.key, () => api.commitWork(i.key, agent))}
           >
             Commit work
           </button>
         )}
         {canPush && (
-          <button className={i.state === 'unpushed' ? 'primary' : ''} disabled={running || wait} title={blocked ?? `git push -u, so ${i.branch} is on the remote`} onClick={() => void act(i.key, () => api.pushWork(i.key))}>
+          <button className={i.state === 'unpushed' ? 'primary' : ''} disabled={running || wait} title={blocked ?? `Asks first, then git push -u, so ${i.branch} is on the remote`} onClick={() => void act(i.key, () => api.pushWork(i.key))}>
             Push
           </button>
         )}
@@ -572,10 +593,17 @@ export function WorkView({ active, debug, now, onMessage }: Props) {
             {g.items.map((i) => (
               <div
                 key={i.key}
-                className={`work-item state-${i.state}`}
-                title={i.path}
+                className={`work-item state-${i.state} ${open === i.key ? 'open' : ''}`}
+                title={`${i.path}\nClick: actions${i.state !== 'orphaned' ? ' · Double-click: open in the editor' : ''}`}
+                onClick={(e) => {
+                  // Not for the buttons; and only the first click of a double-click toggles.
+                  if (e.detail === 1 && !(e.target as Element).closest('.work-actions')) toggle(i.key)
+                }}
                 onDoubleClick={(e) => {
-                  if (!(e.target instanceof HTMLButtonElement) && i.state !== 'orphaned') void act(i.key, () => api.openWork(i.key))
+                  if ((e.target as Element).closest('.work-actions')) return
+                  // Undo the first click's toggle, so the buttons stay as they were before the double-click.
+                  toggle(i.key)
+                  if (i.state !== 'orphaned') void act(i.key, () => api.openWork(i.key))
                 }}
               >
                 <WorkStateIcon state={i.state} />
@@ -598,9 +626,21 @@ export function WorkView({ active, debug, now, onMessage }: Props) {
                     <span className={`work-state state-${i.state}`}>{WORK_STATE_LABEL[i.state]}</span>
                     <span className="where">{workDetail(i)}</span>
                   </div>
-                  {actions(i, true)}
+                  {open === i.key && actions(i, true)}
                 </div>
                 <div className="row-side">{i.lastCommitAt && <time title={`Last commit ${absTime(i.lastCommitAt)}`}>{relTime(i.lastCommitAt, now)}</time>}</div>
+                <button
+                  className="chevron"
+                  title={open === i.key ? 'Hide actions' : 'Actions'}
+                  aria-expanded={open === i.key}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    toggle(i.key)
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden><path d={open === i.key ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4'} /></svg>
+                </button>
               </div>
             ))}
           </section>
