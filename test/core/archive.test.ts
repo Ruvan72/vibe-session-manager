@@ -241,7 +241,7 @@ describe('ConversationArchive', () => {
     await env.archive.sync([env.item(), newer])
 
     expect((await env.archive.search('')).map((h) => h.id)).toEqual(['other', 'sess-1'])
-    expect((await env.archive.search('NEEDLEWORD end')).map((h) => h.id)).toEqual(['sess-1'])
+    expect((await env.archive.search('NEEDLEWORD at the very')).map((h) => h.id)).toEqual(['sess-1'])
     expect((await env.archive.search('needleword'))[0].snippet).toContain('needleword')
     expect((await env.archive.search('other'))[0].snippet).toBeNull()
     expect(await env.archive.search('missing')).toEqual([])

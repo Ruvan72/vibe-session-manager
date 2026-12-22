@@ -6,17 +6,19 @@ import { formatBytes, highlightParts, highlightRegex, isWebLink, turnKind } from
 const html = (source: string, query = '') => renderToStaticMarkup(<Markdown source={source} re={highlightRegex(query)} onLink={() => {}} />)
 
 describe('highlighting', () => {
-  it('marks every word in any case, longest first', () => {
-    expect(highlightParts('Merged the MERGE here', highlightRegex('merge merged'))).toEqual([
-      { text: 'Merged', hit: true },
-      { text: ' the ', hit: false },
-      { text: 'MERGE', hit: true },
-      { text: ' here', hit: false }
+  it('marks the whole phrase in any case, not its words', () => {
+    expect(highlightParts('Merged the MERGE here, the  merge there', highlightRegex('the merge'))).toEqual([
+      { text: 'Merged ', hit: false },
+      { text: 'the MERGE', hit: true },
+      { text: ' here, ', hit: false },
+      { text: 'the  merge', hit: true },
+      { text: ' there', hit: false }
     ])
+    expect(highlightParts('merge the', highlightRegex('the merge')).some((p) => p.hit)).toBe(false)
   })
 
   it('treats special characters as text', () => {
-    expect(highlightParts('a.b axb (c)', highlightRegex('a.b (c)')).filter((p) => p.hit).map((p) => p.text)).toEqual(['a.b', '(c)'])
+    expect(highlightParts('axb (c) a.b (c)', highlightRegex('a.b (c)')).filter((p) => p.hit).map((p) => p.text)).toEqual(['a.b (c)'])
   })
 
   it('has nothing to do without a search', () => {

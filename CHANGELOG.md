@@ -6,6 +6,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ### Changed
 
+- Search on the Sessions and Archive tabs matches what you type as one phrase: `PR-request mandag` finds that text, and no longer every session that has the two words somewhere. A search can no longer combine a word from the conversation with a repo, branch, label or agent name.
 - The buttons of a row on the Work tab show when you click the row, as the details of a session do, so the list is shorter. Double-click still opens the folder in the editor.
 - **Commit work** and **Push** on the Work tab ask before they run, as merge, pull request and cleanup already did.
 

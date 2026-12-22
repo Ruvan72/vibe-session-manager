@@ -1,5 +1,6 @@
 // Pure list logic for the renderer: filtering, grouping and time formatting.
 
+import { phrasePattern } from '../../core/search.ts'
 import type { DayFile, Interval, Light, SearchHit, SessionView, TimeEntry, UsageWindow, WorkItem, WorkJournalEntry, WorkState } from '../../shared/types.ts'
 
 export type Range = 'today' | '3d' | 'all'
@@ -138,13 +139,10 @@ export function absTime(ms: number): string {
   return new Date(ms).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 }
 
-/** Matches every word of a search, for highlighting. Null when there is nothing to highlight. */
+/** Matches the phrase of a search, as the search does, for highlighting. Null when there is nothing to highlight. */
 export function highlightRegex(query: string): RegExp | null {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
-  if (!words.length) return null
-  // Longest first, so "merge" does not take the start of "merged" when both are searched for.
-  const alts = words.sort((a, b) => b.length - a.length).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  return new RegExp(alts.join('|'), 'giu')
+  const pattern = phrasePattern(query)
+  return pattern ? new RegExp(pattern, 'giu') : null
 }
 
 /** Splits text into the parts that match and those that do not, in order. */

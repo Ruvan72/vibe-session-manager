@@ -42,10 +42,22 @@ describe('SearchIndex', () => {
   idx.set({ id: 'a', meta: ['Contoso API notes', 'acmeapp', 'fix/api/contoso-notes'], texts: ['Please add the notes field to the import'] })
   idx.set({ id: 'b', meta: ['Deploy hang', 'acmeapp', 'DEV'], texts: ['why does the DEV deploy hang on migrations?'] })
 
-  it('matches all words in any order across fields, case-insensitively', () => {
-    expect(idx.search('ACME contoso').map((h) => h.id)).toEqual(['a'])
-    expect(idx.search('migrations deploy').map((h) => h.id)).toEqual(['b'])
-    expect(idx.search('contoso migrations')).toEqual([])
+  it('matches the whole phrase, case-insensitively, and not its words on their own', () => {
+    expect(idx.search('DEPLOY hang').map((h) => h.id)).toEqual(['b'])
+    expect(idx.search('  deploy   hang ').map((h) => h.id)).toEqual(['b'])
+    expect(idx.search('hang deploy')).toEqual([])
+    expect(idx.search('deploy migrations')).toEqual([])
+    expect(idx.search('acme').map((h) => h.id).sort()).toEqual(['a', 'b'])
+    expect(idx.search('a.eapp')).toEqual([])
+  })
+
+  it('keeps a phrase to one line of text, and to one field', () => {
+    const i = new SearchIndex()
+    i.set({ id: 'c', meta: ['Fix login', 'acmeapp', 'DEV'], texts: ['the PR-request \t mandag is late\nand so\nis this'] })
+    expect(i.search('PR-request mandag')[0].snippet).toBe('the PR-request mandag is late and so is this')
+    expect(i.search('fix login').map((h) => h.id)).toEqual(['c'])
+    expect(i.search('late and')).toEqual([])
+    expect(i.search('acmeapp dev')).toEqual([])
   })
 
   it('returns a snippet only for conversation matches', () => {
@@ -53,13 +65,14 @@ describe('SearchIndex', () => {
     expect(idx.search('notes field')[0].snippet).toContain('notes field')
   })
 
-  it('finds words spread over prompts and replies, and keeps lowercased texts when more are added', () => {
+  it('does not join prompts and replies, and keeps lowercased texts when more are added', () => {
     const i = new SearchIndex()
     i.set({ id: 'c', meta: ['t'], texts: ['Why is it slow?', 'The Index is MISSING on orders.'] })
-    expect(i.search('slow missing').map((h) => h.id)).toEqual(['c'])
+    expect(i.search('slow? the index')).toEqual([])
+    expect(i.search('index is missing').map((h) => h.id)).toEqual(['c'])
     expect(i.search('missing')[0].snippet).toBe('The Index is MISSING on orders.')
     expect(i.set({ id: 'c', meta: ['t'], texts: ['Why is it slow?', 'The Index is MISSING on orders.', 'Added it.'] })).toBe(true)
-    expect(i.search('added index').map((h) => h.id)).toEqual(['c'])
+    expect(i.search('added it').map((h) => h.id)).toEqual(['c'])
   })
 })
 

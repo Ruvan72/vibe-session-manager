@@ -97,7 +97,7 @@ describe('SessionStore with Codex', () => {
     await store.poll()
     expect(store.get(ID)).toMatchObject({ status: 'idle', light: 'yellow', lightGuess: false, lastReply: 'Cloudflare blocks it.' })
     expect(finished).toEqual([ID])
-    expect(store.search('codex 403').map((h) => h.id)).toEqual([ID])
+    expect(store.search('403').map((h) => h.id)).toEqual([ID])
 
     // A long thread continues in a second file.
     writeFileSync(path.join(env.day, `rollout-2026-10-02T09-00-00-${ID}_01a0cb12-7c89-7383-9aef-9bf89b856226.jsonl`), jsonl(C.meta(iso(0)), C.user(iso(0), 'and now?')))
