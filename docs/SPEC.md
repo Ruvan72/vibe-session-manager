@@ -103,7 +103,7 @@ For other editors and for Codex, see 5.4.
 ### 3.5 Search (MVP)
 
 - Free-text search in titles, the whole conversation (the user's prompts, Claude's and Codex's answers and pasted text, but not tool calls, their output or subagents), repo, worktree, branch and folder names, and agent (`claude` / `codex`) across all sessions. Summaries are included in phase 2.
-- The list is filtered as you type. Words are matched regardless of order and case, and matches are highlighted.
+- The list is filtered as you type. The whole search is matched as one phrase, regardless of case: `PR-request mandag` finds that text, not sessions that have the two words apart. Matches are highlighted.
 - Search ignores the time filter, so older sessions can also be found.
 - The index is built in the background at startup and is kept in memory only. Each prompt, each answer and each piece of pasted text is stored with at most 20,000 characters. The conversation text is not written to disk by this index (see 7); the archive (3.9) is separate and opt-in.
 

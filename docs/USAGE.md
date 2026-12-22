@@ -16,7 +16,7 @@ Click a session to show its details (last prompt, last reply, time) and click ag
 
 **Labels** (details, or `Ctrl+L`) mark sessions as to-dos. It opens a checklist with **Pending merge**, **Needs attention**, **Review with peer** and any labels you added yourself. Below the list you can type a new label, pick one of 10 icons and add it. The × next to a label deletes it everywhere. A session shows its labels on its row, comma-separated, and each label in use gets a chip next to **Open only** that filters the list. Labelled sessions stay in the list whatever the time range is. Labels do not change the traffic light or the tray badge. They are stored in `~/.vibe-session-manager/labels.json`.
 
-**Search** matches titles, repo, worktree and branch names, folders and the conversation itself (prompts, replies and pasted text, not tool output). Type `claude`, `codex` or `cowork` to see only one agent.
+**Search** matches titles, repo, worktree and branch names, folders and the conversation itself (prompts, replies and pasted text, not tool output). What you type is matched as one phrase, in any case: `PR-request mandag` finds that text, and not sessions that only have the two words apart. The phrase must be on one line of the conversation, or within one name. Type `claude`, `codex` or `cowork` on its own to see only one agent.
 
 ## Shortcuts
 
@@ -116,7 +116,7 @@ Claude Code only keeps old transcripts for a while, and its history only shows t
 
 **It is off until you turn it on**, in the tab itself or under Settings → Conversation archive. The first pass copies everything that is on disk, and after that the app copies what is new once a minute. Sessions that were already deleted before you turned it on cannot be recovered.
 
-**Search** finds words in any order, in the titles, names and all the text of the conversations: prompts, replies, pasted text and what subagents wrote. Without a search the tab lists every session, newest first. **All repos** next to the counts narrows the results to the repos you tick, by repo name; Cowork sessions without a folder are under **Cowork**.
+**Search** finds the phrase you type, as on the Sessions tab, in the titles, names and all the text of the conversations: prompts, replies, pasted text and what subagents wrote. Without a search the tab lists every session, newest first. **All repos** next to the counts narrows the results to the repos you tick, by repo name; Cowork sessions without a folder are under **Cowork**.
 
 **Click a result** to read the conversation as Markdown, with the matches highlighted. In a narrow window the reader takes the place of the results, and from about 820 pixels wide they are side by side.
 

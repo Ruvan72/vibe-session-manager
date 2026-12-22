@@ -1,4 +1,4 @@
-// Free-text search over titles, repo/worktree/branch names, folders and the conversation:
+// Free-text search for a phrase in titles, repo/worktree/branch names, folders and the conversation:
 // prompts, replies and pasted text (spec 3.5). Tool calls and their output are not searched.
 
 import type { SearchHit } from '../shared/types.ts'
@@ -25,6 +25,34 @@ interface Indexed {
 
 export function tokenize(query: string): string[] {
   return query.toLowerCase().split(/\s+/).filter(Boolean)
+}
+
+/**
+ * The words of a query as a pattern for the phrase: spaces or tabs between two of them, but no line break.
+ * The archive's reader marks matches one line of text at a time, so a phrase over two lines could not be shown.
+ */
+export function phrasePattern(query: string): string | null {
+  const words = tokenize(query)
+  return words.length ? words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^\\S\\r\\n]+') : null
+}
+
+/** Finds the phrase in lowercased text: where it starts and how long it is there. Null for an empty query. */
+function phraseFinder(query: string): ((lower: string) => { at: number; len: number } | null) | null {
+  const words = tokenize(query)
+  if (!words.length) return null
+  if (words.length === 1) {
+    return (lower) => {
+      const at = lower.indexOf(words[0])
+      return at < 0 ? null : { at, len: words[0].length }
+    }
+  }
+  const re = new RegExp(phrasePattern(query)!, 'u')
+  // Most texts do not have the first word, and looking for that is much faster than the pattern.
+  return (lower) => {
+    if (!lower.includes(words[0])) return null
+    const m = re.exec(lower)
+    return m ? { at: m.index, len: m[0].length } : null
+  }
 }
 
 function snippet(raw: string, at: number, len: number, width = 60): string {
@@ -58,25 +86,26 @@ export class SearchIndex {
     return this.docs.delete(id)
   }
 
-  /** Every token must occur somewhere in the session, in any order. */
+  /**
+   * The whole query must occur as one phrase: its words in that order, next to each other on one line of
+   * the conversation, or within one of the listed fields.
+   */
   search(query: string): SearchHit[] {
-    const tokens = tokenize(query)
-    if (!tokens.length) return []
+    const find = phraseFinder(query)
+    if (!find) return []
     const hits: SearchHit[] = []
     for (const [id, d] of this.docs) {
-      let textHit: { raw: string; at: number; len: number } | null = null
-      let all = true
-      for (const tok of tokens) {
-        if (d.meta.includes(tok)) continue
-        const t = d.texts.find((t) => t.lower.includes(tok))
-        if (!t) {
-          all = false
-          break
-        }
-        // Lowercasing can change the length of a few characters; then the raw offsets do not line up.
-        textHit ??= { raw: t.raw.length === t.lower.length ? t.raw : t.lower, at: t.lower.indexOf(tok), len: tok.length }
+      if (find(d.meta)) {
+        hits.push({ id, snippet: null })
+        continue
       }
-      if (all) hits.push({ id, snippet: textHit ? snippet(textHit.raw, textHit.at, textHit.len) : null })
+      for (const t of d.texts) {
+        const m = find(t.lower)
+        if (!m) continue
+        // Lowercasing can change the length of a few characters; then the raw offsets do not line up.
+        hits.push({ id, snippet: snippet(t.raw.length === t.lower.length ? t.raw : t.lower, m.at, m.len) })
+        break
+      }
     }
     return hits
   }
